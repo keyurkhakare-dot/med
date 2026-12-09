@@ -1,0 +1,118 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isAdmin() { return signedIn() && request.auth.token.admin == true; }
+    function hasRole(role) { return signedIn() && request.auth.token.role == role; }
+    function owns(uid) { return signedIn() && request.auth.uid == uid; }
+
+    // User profile: never allow clients to grant themselves admin or change role claims.
+    match /users/{uid} {
+      allow read: if owns(uid) || isAdmin();
+      allow create: if owns(uid)
+        && request.resource.data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'area', 'createdAt'])
+        && request.resource.data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt'])
+        && request.resource.data.uid == uid
+        && request.resource.data.role in ['patient', 'doctor', 'volunteer'];
+      allow update: if owns(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'area', 'phone', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Public provider cards must contain no private credential or contact data.
+    match /providers/{providerId} {
+      allow get, list: if (resource.data.isPublic == true && resource.data.verified == true && resource.data.get('suspended', false) == false) || isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Applications are private. Admin status changes should normally use callable Cloud Functions.
+    match /doctorApplications/{applicationId} {
+      allow create: if hasRole('doctor')
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'Pending review'
+        && request.resource.data.keys().hasOnly(['userId', 'name', 'specialty', 'registrationNumber', 'area', 'experience', 'status', 'createdAt']);
+      allow get, list: if (signedIn() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'adminNote', 'reviewedAt']);
+      allow delete: if false;
+    }
+
+    // Appointment docs contain patient/provider IDs and booking details, not medical records.
+    match /appointments/{appointmentId} {
+      function isAssignedDoctor() {
+        return signedIn()
+          && exists(/databases/$(database)/documents/providers/$(resource.data.providerId))
+          && get(/databases/$(database)/documents/providers/$(resource.data.providerId)).data.ownerUid == request.auth.uid;
+      }
+      allow create: if hasRole('patient')
+        && request.resource.data.patientId == request.auth.uid
+        && request.resource.data.status == 'Requested'
+        && request.resource.data.keys().hasOnly(['patientId', 'providerId', 'mode', 'date', 'slot', 'status', 'reason', 'createdAt']);
+      allow get, list: if isAdmin() || (signedIn() && resource.data.patientId == request.auth.uid) || isAssignedDoctor();
+      allow update: if isAdmin() || (isAssignedDoctor()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'date', 'slot', 'doctorNote', 'updatedAt'])
+        && request.resource.data.status in ['Confirmed', 'Rescheduled', 'Cancelled', 'Completed', 'No-show'])
+        || (signedIn() && resource.data.patientId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && resource.data.status in ['Requested', 'Confirmed', 'Rescheduled']
+          && request.resource.data.status == 'Cancelled');
+      allow delete: if false;
+    }
+
+    // Assistance requests are visible only to their owner and authorized admins.
+    // Donor contact information and exact home addresses must never be stored here.
+    match /assistanceRequests/{requestId} {
+      allow create: if hasRole('patient')
+        && request.resource.data.patientId == request.auth.uid
+        && request.resource.data.status == 'Received'
+        && request.resource.data.keys().hasOnly(['patientId', 'type', 'status', 'area', 'urgency', 'details', 'contactPreference', 'bloodGroup', 'units', 'hospital', 'medicine', 'quantity', 'prescriptionNote', 'createdAt']);
+      allow get, list: if isAdmin() || (signedIn() && resource.data.patientId == request.auth.uid);
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Volunteer-visible task docs must contain only minimum, non-clinical information.
+    // Task claiming should call a Cloud Function using a Firestore transaction.
+    match /tasks/{taskId} {
+      allow create: if hasRole('patient')
+        && request.resource.data.patientId == request.auth.uid
+        && request.resource.data.status == 'Available'
+        && request.resource.data.keys().hasOnly(['patientId', 'category', 'area', 'taskDetails', 'status', 'createdAt', 'updatedAt']);
+      allow get, list: if isAdmin()
+        || (signedIn() && resource.data.patientId == request.auth.uid)
+        || (hasRole('volunteer') && resource.data.status in ['Available', 'Assigned', 'In progress', 'Completed']);
+      allow update: if signedIn() && resource.data.volunteerId == request.auth.uid
+        && resource.data.status in ['Assigned', 'In progress']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'progressNote', 'updatedAt'])
+        && request.resource.data.status in ['In progress', 'Completed'];
+      allow delete: if false;
+    }
+
+    // A donor profile contains only an alias, blood group, broad area and consent state.
+    // Private phone/address/eligibility records belong in a separate restricted collection.
+    match /donorProfiles/{donorId} {
+      allow get, list: if isAdmin() || (signedIn() && resource.data.consent == true && resource.data.available == true);
+      allow create: if hasRole('patient') && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['ownerUid', 'alias', 'bloodGroup', 'area', 'available', 'consent', 'updatedAt']);
+      allow update: if signedIn() && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['alias', 'area', 'available', 'consent', 'updatedAt']);
+      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+    }
+
+    match /notifications/{notificationId} {
+      allow get, list: if signedIn() && resource.data.userId == request.auth.uid;
+      allow update: if signedIn() && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow create, delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false; // trusted server only
+    }
+
+    // Private credentials/medical records must use separate rules and strict consent checks.
+    match /{document=**} { allow read, write: if false; }
+  }
+}
